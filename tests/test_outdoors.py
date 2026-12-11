@@ -424,6 +424,7 @@ async def test_later_trail_camera_post_requires_fresh_content(
     ("direction", "caption", "status", "valid"),
     [
         ("Low view across an alder swamp.", "Somebody found the side road.", "completed", True),
+        ("Low view\nacross a swamp.", "\nLow and quiet. ", "completed", True),
         ("Low view across an alder swamp.", "A sight\nwith two lines.", "completed", False),
         ("Low view across an alder swamp.", "<@123>", "completed", False),
         ("x" * 601, "Low and quiet.", "completed", False),
@@ -440,13 +441,14 @@ async def test_scene_draft_is_budgeted_and_bounded(
     prior = SceneDraft("A high view across thick birch.", "Going out on a limb.")
     if valid:
         assert await bot.draft_scene("Trail camera in Michigan.", [prior], "maintenance") == (
-            SceneDraft(direction, caption)
+            SceneDraft(" ".join(direction.split()), caption.strip())
         )
     else:
         with pytest.raises(ValueError):
             await bot.draft_scene("Trail camera in Michigan.", [prior], "maintenance")
     request = provider.requests[0]
     assert request["store"] is False
+    assert "at most 400 characters" in request["instructions"]
     assert prior.direction in request["input"][0]["content"]
     assert private_test_ledger.summary()["maintenance_usd"] > 0
 

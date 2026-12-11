@@ -234,10 +234,12 @@ class OpenAITruaxResponder:
             "Design a fresh photo-style image of an imagined Upper Peninsula scene. "
             "Follow the subject constraints. Describe a specific composition with a distinct "
             "camera position, setting, light and focal detail. Change the visual idea across "
-            "scenes, even if the broad subject repeats. Write a short, casual caption tied "
-            "to a detail in that composition. Avoid echoes of prior captions and generic "
-            "catchphrases. Use a single plain-text line with no links, mentions, hashtags, "
-            "personal history or claims of an actual sighting. Return only the required JSON."
+            "scenes, even if the broad subject repeats. Keep the direction to one paragraph "
+            "of at most 400 characters. Write a casual caption of at most 70 characters "
+            "tied to a detail in that composition. Avoid echoes of prior captions and generic "
+            "catchphrases. Use a single plain-text caption with no links, mentions, hashtags, "
+            "Markdown, personal history or claims of a real sighting. "
+            "Return only the required JSON."
         )
         context = json.dumps(
             {
@@ -287,12 +289,13 @@ class OpenAITruaxResponder:
         if not isinstance(data, dict) or set(data) != {"direction", "caption"}:
             raise ValueError("Invalid outdoor scene draft")
         direction, caption = data["direction"], data["caption"]
+        if not isinstance(direction, str) or not isinstance(caption, str):
+            raise ValueError("Invalid outdoor scene wording")
+        direction, caption = " ".join(direction.split()), caption.strip()
         if not (
-            isinstance(direction, str)
-            and 0 < len(direction.encode()) <= 600
+            0 < len(direction.encode()) <= 600
             and direction.isprintable()
             and any(char.isalnum() for char in direction)
-            and isinstance(caption, str)
             and 0 < len(caption) <= 96
             and caption.isprintable()
             and any(char.isalnum() for char in caption)
@@ -300,7 +303,7 @@ class OpenAITruaxResponder:
             and "://" not in caption
         ):
             raise ValueError("Invalid outdoor scene wording")
-        return SceneDraft(direction.strip(), caption.strip())
+        return SceneDraft(direction, caption)
 
     async def allow_scheduled_share(self, messages: Sequence[str]) -> bool:
         """One bounded timing decision before an optional paid visual contribution."""
