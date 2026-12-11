@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -7,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
-from test_aurora import generator
+from PIL import Image
+from test_aurora import generator, image_response
 from test_context_tools import Provider, responder, response
 from test_discord_client import make_client
 
@@ -26,7 +28,7 @@ from trubot.outdoors import (
     read_forecast,
     seasonal_scenes,
 )
-from trubot.requested_scenes import requested_region
+from trubot.requested_scenes import SceneDraft, requested_region
 from trubot.up_conditions import UPConditionsSkill
 
 NOW = datetime(2026, 10, 18, 17, tzinfo=UTC)
@@ -339,6 +341,114 @@ async def test_real_handler_sends_once_and_context_race_defers(store):
     assert store.summary()["outcomes"] == {"posted": 1}
     assert tracker.snapshot(10, NOW).ambient_replies_today == 1
     await client.close()
+
+
+@pytest.mark.parametrize("second", ["fresh", "legacy", "caption", "direction", "image"])
+async def test_later_trail_camera_post_requires_fresh_content(
+    tmp_path, private_test_ledger, second
+):
+    from dataclasses import replace
+
+    now = NOW.replace(month=7, day=10)
+    path = tmp_path / "outdoors.sqlite3"
+    store = OutdoorStore.initialize(path, now=now - timedelta(days=8))
+    client, _, _, _ = make_client(clock=lambda: now)
+    client._settings = replace(client._settings, aurora_channel_id=10)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 10
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=555))
+    first = SceneDraft("A pine marten crossing a mossy log from above.", "Traffic on the log.")
+    proposed = SceneDraft("A ground-level view of a fox in bracken.", "Rush hour in the ferns.")
+    if second == "legacy":
+        proposed = replace(proposed, caption="Management finally showed up!")
+    if second == "caption":
+        proposed = replace(proposed, caption="TRAFFIC ON THE LOG!")
+    if second == "direction":
+        proposed = replace(proposed, direction=first.direction.upper())
+
+    def gradients(reverse=False, lighten=False):
+        data = io.BytesIO()
+        pixels = Image.linear_gradient("L")
+        if reverse:
+            pixels = pixels.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        if lighten:
+            pixels = pixels.point(lambda value: (value + 40) // 2)
+        pixels.resize((1536, 1024)).save(data, format="PNG")
+        return data.getvalue()
+
+    first_response = image_response(gradients())
+    second_response = image_response(gradients(reverse=second != "image", lighten=True))
+    forecast = AsyncMock(return_value=Forecast("available"))
+    with (
+        patch.object(client, "get_channel", return_value=channel),
+        patch.object(client, "_outdoor_scope_current", AsyncMock(return_value=True)),
+        patch.object(client, "_aurora_channel_ready", AsyncMock(return_value=True)),
+        patch.object(client, "_aurora_timing_ok", AsyncMock(return_value=True)),
+        patch.object(client, "_outdoor_context_stamp", AsyncMock(return_value=())),
+    ):
+        images, api = generator(private_test_ledger, first_response)
+        images.draft = AsyncMock(return_value=first)
+        client._aurora = OutdoorFeature(store, images, collect=forecast)
+        assert await client._aurora_cycle()
+        api.images.edit.assert_not_awaited()
+        first_prompt = api.images.generate.call_args.kwargs["prompt"]
+
+        now += timedelta(days=22)
+        images, api = generator(private_test_ledger, second_response)
+        images.draft = AsyncMock(return_value=proposed)
+        client._aurora = OutdoorFeature(OutdoorStore(path), images, collect=forecast)
+        assert await client._aurora_cycle() is (second == "fresh")
+        assert images.draft.call_args.args[1] == [first]
+        api.images.edit.assert_not_awaited()
+        if second in {"fresh", "image"}:
+            second_prompt = api.images.generate.call_args.kwargs["prompt"]
+            assert first.direction in first_prompt and proposed.direction in second_prompt
+            assert first_prompt != second_prompt
+        else:
+            api.images.generate.assert_not_awaited()
+
+    outcomes = store.summary()["outcomes"]
+    if second == "fresh":
+        assert outcomes == {"posted": 2}
+        assert [send.args[0].splitlines()[0] for send in channel.send.await_args_list] == [
+            first.caption,
+            proposed.caption,
+        ]
+    else:
+        assert outcomes == {"posted": 1, "deferred": 1}
+        assert channel.send.await_count == 1
+    await client.close()
+
+
+@pytest.mark.parametrize(
+    ("direction", "caption", "status", "valid"),
+    [
+        ("Low view across an alder swamp.", "Somebody found the side road.", "completed", True),
+        ("Low view across an alder swamp.", "A sight\nwith two lines.", "completed", False),
+        ("Low view across an alder swamp.", "<@123>", "completed", False),
+        ("x" * 601, "Low and quiet.", "completed", False),
+        ("Low view across an alder swamp.", "Low and quiet.", "incomplete", False),
+    ],
+)
+async def test_scene_draft_is_budgeted_and_bounded(
+    private_test_ledger, direction, caption, status, valid
+):
+    provider = Provider(
+        [response(json.dumps({"direction": direction, "caption": caption}), status=status)]
+    )
+    bot = responder(provider, private_test_ledger, UPConditionsSkill())
+    prior = SceneDraft("A high view across thick birch.", "Going out on a limb.")
+    if valid:
+        assert await bot.draft_scene("Trail camera in Michigan.", [prior], "maintenance") == (
+            SceneDraft(direction, caption)
+        )
+    else:
+        with pytest.raises(ValueError):
+            await bot.draft_scene("Trail camera in Michigan.", [prior], "maintenance")
+    request = provider.requests[0]
+    assert request["store"] is False
+    assert prior.direction in request["input"][0]["content"]
+    assert private_test_ledger.summary()["maintenance_usd"] > 0
 
 
 @pytest.mark.parametrize("boundary", [0, 1])

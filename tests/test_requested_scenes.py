@@ -9,15 +9,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+from test_aurora import generator, png
 from test_discord_client import NOW, fake_channel, fake_message, make_client
 
-from trubot.aurora_image import AuroraImage, AuroraImageGenerator, scene_prompt
+from trubot.aurora_image import AuroraImage, scene_prompt
 from trubot.budget import BudgetExceeded
 from trubot.conversation import ReplyMode
 from trubot.learning import Identity, LearningUnavailable
 from trubot.requested_scenes import (
     DAILY_LIMIT,
+    RepeatedScene,
     RequestedScenes,
+    SceneDraft,
     SceneStore,
     main,
     operation_key,
@@ -480,17 +483,39 @@ async def test_cooldown_response_is_deduplicated_and_records_participation(handl
 async def test_requested_generator_uses_closed_public_prompt_and_existing_accounted_adapter(
     private_test_ledger,
 ):
-    client = MagicMock()
-    generator = AuroraImageGenerator(client, private_test_ledger)
-    generator._generate = AsyncMock(return_value=b"pixels")
-    result = await generator.generate_requested("Marquette", purpose="maintenance")
-    generator._generate.assert_awaited_once_with(scene_prompt("Marquette"), purpose="maintenance")
-    assert result.data == b"pixels"
+    gen, client = generator(private_test_ledger)
+    result = await gen.generate_requested("Marquette", purpose="maintenance")
+    assert client.images.generate.call_args.kwargs["prompt"].startswith(scene_prompt("Marquette"))
+    assert result.data
     assert "AI-generated" in result.caption
     assert "last night" not in result.caption
     assert "Not a real photograph" in result.description
     with pytest.raises(ValueError):
-        await generator.generate_requested("Marquette; private story")
+        await gen.generate_requested("Marquette; private story")
+
+
+async def test_repeated_artwork_is_blocked_in_requested_discord_handler(handler):
+    client, channel, request, images, _, _, _ = handler
+    images.generate_requested.side_effect = RepeatedScene
+    assert not await client._respond_scene(channel, request, "Marquette", request.author.id)
+    channel.send.assert_not_awaited()
+    assert list(status(client._scenes.store).values()) == ["blocked"]
+
+
+def test_concurrent_generators_can_reserve_an_image_only_once(store):
+    data = png()
+
+    def reserve(index):
+        draft = SceneDraft(f"Direction {index}", f"Caption {index}")
+        try:
+            SceneStore(store.path).reserve_artwork(draft, data)
+        except RepeatedScene:
+            return False
+        return True
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(reserve, range(4))) == 1
+    assert len(store.recent_artwork()) == 1
 
 
 async def test_in_place_discord_cache_edit_cannot_change_original_authorization(handler):

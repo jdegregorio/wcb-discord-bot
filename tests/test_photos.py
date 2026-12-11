@@ -1,4 +1,4 @@
-"""Pixel-grounded photo lifecycle, bounded maintenance and reference generation."""
+"""Pixel-grounded photo lifecycle and bounded maintenance."""
 
 import hashlib
 import io
@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 from PIL import Image
-from test_aurora import generator, image_response, png
+from test_aurora import generator, png
 from test_learning import AUDIT, NOW
 from test_native_context import channel_with, message
 
@@ -209,26 +209,18 @@ async def test_cycle_captures_and_describes_pixels_once_without_learning_profile
     assert await memory.reference("trail_camera")
 
 
-async def test_actual_edit_input_and_separate_image_token_cost(photos, private_test_ledger):
+async def test_scene_generation_does_not_reuse_an_available_photo(photos, private_test_ledger):
     memory, _, _, _ = photos
     _, row = await captured(photos)
     ready(memory, row)
-    response = image_response()
-    response.usage.input_tokens_details.image_tokens = 1000
-    response.usage.input_tokens = 1100
-    response.usage.total_tokens = 2500
+    assert await memory.reference("trail_camera")
     gen, client = generator(private_test_ledger)
-    gen.photos = memory
-    client.images.edit = AsyncMock(return_value=response)
     result = await gen.generate_life("trail_camera")
-    client.images.generate.assert_not_awaited()
-    args = client.images.edit.call_args.kwargs
-    assert args["image"][0] == "reference.jpg" and args["image"][2] == "image/jpeg"
-    assert "camera position" in args["prompt"] and "AI-generated" in result.caption
-    assert result.data == png() and await result.source_check()
-    assert private_test_ledger.summary()["runtime_usd"] == 0.0505
-    memory.store.drop(10, [100], deleted=True, now=NOW)
-    assert not await result.source_check()
+    client.images.edit.assert_not_awaited()
+    args = client.images.generate.call_args.kwargs
+    assert "image" not in args and "composition reference" not in args["prompt"]
+    assert result.data == png() and "AI-generated" in result.caption
+    assert private_test_ledger.summary()["runtime_usd"] == 0.0425
 
 
 @pytest.mark.parametrize(

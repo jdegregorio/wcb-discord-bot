@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
@@ -14,15 +15,66 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from trubot.aurora_image import AuroraImage
+from PIL import Image
+
 from trubot.learning import LearningUnavailable, _private, _time
+
+if TYPE_CHECKING:
+    from trubot.aurora_image import AuroraImage
 
 MAX_REQUEST_AGE = timedelta(minutes=5)
 IMAGE_COOLDOWN = timedelta(minutes=10)
 DAILY_LIMIT = 3
 Claim = Literal["claimed", "duplicate", "limited", "blocked"]
+# The old built-in captions predate the publication history.
+LEGACY_CAPTIONS = frozenset(
+    {
+        "Management finally showed up.",
+        "Not a bad view.",
+        "Winter can take its time.",
+        "Lake's starting to get ideas.",
+        "About time.",
+        "Pretty good excuse to look north.",
+        "Lake Superior showing off.",
+        "Would sit here for a while.",
+    }
+)
+ARTWORK_SCHEMA = """CREATE TABLE IF NOT EXISTS scene_artwork (
+    visual_hash TEXT PRIMARY KEY NOT NULL, caption_key TEXT UNIQUE, direction_key TEXT UNIQUE,
+    caption TEXT, direction TEXT
+)"""
+MAX_VISUAL_DISTANCE = 36  # Out of 128 bits. Catches the two incident compositions.
+
+
+class RepeatedScene(ValueError):
+    """An earlier generated scene used the same wording, direction or composition."""
+
+
+@dataclass(frozen=True, slots=True)
+class SceneDraft:
+    direction: str
+    caption: str
+
+
+def _word_key(text: str) -> str:
+    return "".join(char for char in text.casefold() if char.isalnum())
+
+
+def visual_hash(data: bytes) -> int:
+    """Fingerprint 128 changes in brightness across and down the composition."""
+    with Image.open(io.BytesIO(data)) as image:
+        pixels = image.convert("L").resize((9, 9), Image.Resampling.LANCZOS).tobytes()
+    fingerprint = 0
+    for y in range(8):
+        for x in range(8):
+            index = y * 9 + x
+            fingerprint = (fingerprint << 1) | (pixels[index] > pixels[index + 1])
+            fingerprint = (fingerprint << 1) | (pixels[index] > pixels[index + 9])
+    return fingerprint
+
+
 # A full grammar, not keyword co-occurrence. Unsupported modifiers stay with the
 # ordinary responder rather than silently authorizing a different paid picture.
 _REQUEST = re.compile(
@@ -164,6 +216,53 @@ class SceneStore:
             ):
                 raise LearningUnavailable("Invalid requested-scene state transition")
 
+    def recent_artwork(self) -> list[SceneDraft]:
+        with self.transaction() as db:
+            db.execute(ARTWORK_SCHEMA)
+            return [
+                SceneDraft(direction, caption)
+                for direction, caption in db.execute(
+                    "SELECT direction,caption FROM scene_artwork WHERE caption_key IS NOT NULL "
+                    "ORDER BY rowid DESC LIMIT 12"
+                )
+            ]
+
+    def check_draft(self, draft: SceneDraft) -> None:
+        with self.transaction() as db:
+            self._fresh_draft(db, draft)
+
+    def reserve_artwork(self, draft: SceneDraft, data: bytes) -> None:
+        fingerprint = visual_hash(data)
+        with self.transaction() as db:
+            keys = self._fresh_draft(db, draft)
+            if any(
+                (fingerprint ^ int(prior, 16)).bit_count() <= MAX_VISUAL_DISTANCE
+                for (prior,) in db.execute("SELECT visual_hash FROM scene_artwork")
+            ):
+                raise RepeatedScene("Generated image is too similar to an earlier scene")
+            # Commit before returning a sendable image, including across parallel
+            # requests and restarts. An ambiguous send cannot make it reusable.
+            db.execute(
+                "INSERT INTO scene_artwork"
+                "(visual_hash,caption_key,direction_key,caption,direction) "
+                "VALUES (?,?,?,?,?)",
+                (f"{fingerprint:032x}", *keys, draft.caption, draft.direction),
+            )
+
+    @staticmethod
+    def _fresh_draft(db: sqlite3.Connection, draft: SceneDraft) -> tuple[str, str]:
+        db.execute(ARTWORK_SCHEMA)
+        caption, direction = _word_key(draft.caption), _word_key(draft.direction)
+        if (
+            caption in {_word_key(old) for old in LEGACY_CAPTIONS}
+            or db.execute(
+                "SELECT 1 FROM scene_artwork WHERE caption_key=? OR direction_key=?",
+                (caption, direction),
+            ).fetchone()
+        ):
+            raise RepeatedScene("Generated wording was already used for an outdoor scene")
+        return caption, direction
+
 
 class RequestedImageGenerator(Protocol):
     async def generate_requested(self, region: str, *, purpose: str) -> AuroraImage: ...
@@ -192,6 +291,9 @@ class RequestedScenes:
                 await asyncio.to_thread(self.store.finish, request_key, "blocked")
                 return "blocked", None
             image = await self.images.generate_requested(region, purpose=self.purpose)
+        except RepeatedScene:
+            await asyncio.to_thread(self.store.finish, request_key, "blocked")
+            return "blocked", None
         except BaseException:
             # Never reopen a claim after cancellation or an ambiguous paid request.
             await asyncio.to_thread(self.store.finish, request_key, "failed")

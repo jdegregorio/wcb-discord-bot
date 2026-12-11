@@ -92,7 +92,10 @@ def build_client(settings: Settings, *, spending_purpose: str = "runtime") -> Tr
     except LearningUnavailable:
         logger.warning("Learning paused: verified private state unavailable")
     photos = PhotoMemory(learning, responder) if learning else None
-    images = AuroraImageGenerator(openai_client, budget, photos=photos)
+    scene_store = SceneStore(settings.learning_store_path.with_name("requested-scenes.sqlite3"))
+    images = AuroraImageGenerator(
+        openai_client, budget, store=scene_store, draft=responder.draft_scene
+    )
     return TruBotClient(
         settings=settings,
         responder=responder,
@@ -106,11 +109,7 @@ def build_client(settings: Settings, *, spending_purpose: str = "runtime") -> Tr
             if settings.aurora_channel_id
             else None
         ),
-        scenes=RequestedScenes(
-            SceneStore(settings.learning_store_path.with_name("requested-scenes.sqlite3")),
-            images,
-            spending_purpose,
-        ),
+        scenes=RequestedScenes(scene_store, images, spending_purpose),
         participation=participation,
         attention=attention,
         readiness=readiness,

@@ -36,6 +36,7 @@ from trubot.reply_brevity import BRIEF_REPLY_GUIDANCE, needs_brief_reply
 from trubot.reply_diagnostics import log_reply_context
 from trubot.reply_focus import preceding_human_turn
 from trubot.reply_presentation import ordinary_reply, requested_quotation
+from trubot.requested_scenes import LEGACY_CAPTIONS, SceneDraft
 from trubot.vision import IMAGE_TOKEN_BOUND, MAX_IMAGES
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,79 @@ class OpenAITruaxResponder:
         ):
             raise ValueError("Invalid private outdoor plan")
         return interval, consider
+
+    async def draft_scene(self, subject: str, recent: list[SceneDraft], purpose: str) -> SceneDraft:
+        instructions = (
+            "Design a fresh photo-style image of an imagined Upper Peninsula scene. "
+            "Follow the subject constraints. Describe a specific composition with a distinct "
+            "camera position, setting, light and focal detail. Change the visual idea across "
+            "scenes, even if the broad subject repeats. Write a short, casual caption tied "
+            "to a detail in that composition. Avoid echoes of prior captions and generic "
+            "catchphrases. Use a single plain-text line with no links, mentions, hashtags, "
+            "personal history or claims of an actual sighting. Return only the required JSON."
+        )
+        context = json.dumps(
+            {
+                "subject": subject,
+                "prior_scenes": [
+                    {"direction": draft.direction, "caption": draft.caption} for draft in recent
+                ],
+                "retired_captions": sorted(LEGACY_CAPTIONS),
+            },
+            ensure_ascii=False,
+        )
+        response = await self._generate(
+            input_bound=len((instructions + context).encode()) + 2048,
+            output_bound=280,
+            mode=ReplyMode.AMBIENT,
+            purpose=purpose,
+            retry_limit=0,
+            request=ResponseCreateParamsNonStreaming(
+                model=self._model,
+                service_tier="default",
+                instructions=instructions,
+                input=[{"role": "user", "content": context}],
+                reasoning={"effort": "none"},
+                max_output_tokens=280,
+                store=False,
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": "outdoor_scene_draft",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "direction": {"type": "string"},
+                                "caption": {"type": "string"},
+                            },
+                            "required": ["direction", "caption"],
+                            "additionalProperties": False,
+                        },
+                    }
+                },
+            ),
+        )
+        if response.status != "completed":
+            raise ValueError("Incomplete outdoor scene draft")
+        data = json.loads(response.output_text)
+        if not isinstance(data, dict) or set(data) != {"direction", "caption"}:
+            raise ValueError("Invalid outdoor scene draft")
+        direction, caption = data["direction"], data["caption"]
+        if not (
+            isinstance(direction, str)
+            and 0 < len(direction.encode()) <= 600
+            and direction.isprintable()
+            and any(char.isalnum() for char in direction)
+            and isinstance(caption, str)
+            and 0 < len(caption) <= 96
+            and caption.isprintable()
+            and any(char.isalnum() for char in caption)
+            and not any(char in caption for char in "<>@#[]`*_~|")
+            and "://" not in caption
+        ):
+            raise ValueError("Invalid outdoor scene wording")
+        return SceneDraft(direction.strip(), caption.strip())
 
     async def allow_scheduled_share(self, messages: Sequence[str]) -> bool:
         """One bounded timing decision before an optional paid visual contribution."""

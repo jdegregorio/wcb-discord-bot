@@ -28,6 +28,7 @@ from trubot.aurora_image import AuroraImage, AuroraImageGenerator
 from trubot.budget import BudgetExceeded, BudgetUnavailable
 from trubot.config import ConfigurationError, Settings
 from trubot.learning import LearningUnavailable
+from trubot.requested_scenes import SceneDraft, SceneStore
 
 NOW = datetime(2026, 10, 17, 12, tzinfo=UTC)
 OBSERVED = datetime(2026, 10, 17, 3, tzinfo=UTC)
@@ -256,9 +257,15 @@ def generator(ledger, response=None, error=None):
     client = MagicMock(spec=AsyncOpenAI)
     client.with_options.return_value = client
     client.images = SimpleNamespace(
-        generate=AsyncMock(return_value=response or image_response(), side_effect=error)
+        generate=AsyncMock(return_value=response or image_response(), side_effect=error),
+        edit=AsyncMock(),
     )
-    return AuroraImageGenerator(client, ledger), client
+    path = ledger.path.with_name("requested-scenes.sqlite3")
+    store = SceneStore(path) if path.exists() else SceneStore.initialize(path)
+    draft = AsyncMock(
+        return_value=SceneDraft("An open view from the opposite shore.", "Quiet edge.")
+    )
+    return AuroraImageGenerator(client, ledger, store=store, draft=draft), client
 
 
 @pytest.mark.asyncio

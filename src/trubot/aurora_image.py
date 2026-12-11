@@ -8,16 +8,13 @@ import binascii
 import io
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
 from PIL import Image
 
 from trubot.aurora import REGIONS, Opportunity
 from trubot.budget import IMAGE_MODEL, BudgetUnavailable, UsageLedger
-
-if TYPE_CHECKING:
-    from trubot.photos import PhotoMemory, PhotoReference
+from trubot.requested_scenes import SceneDraft, SceneStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +22,6 @@ class AuroraImage:
     data: bytes
     caption: str
     description: str
-    source_check: Callable[[], Awaitable[bool]] | None = None
 
 
 def image_prompt(opportunity: Opportunity) -> str:
@@ -47,146 +43,117 @@ def scene_prompt(region: str) -> str:
     )
 
 
+_SUBJECTS = {
+    "lake_view": "A quiet inland lake shoreline in ordinary daylight.",
+    "trail_camera": (
+        "A candid trail-camera view of Upper Peninsula wildlife in native mixed woodland, "
+        "with natural animal behavior. Avoid a deer close to the left edge looking into the "
+        "camera. Use natural framing without a camera timestamp."
+    ),
+    "woodpile": (
+        "A modest split-hardwood woodpile near a simple woodshed in autumn. "
+        "Avoid people, running tools, dangerous action and luxury cabins."
+    ),
+    "lake_freeze": (
+        "A SMALL inland lake with new shore ice and open water farther out. "
+        "Not Lake Superior frozen solid. No people on ice or implication it is safe to walk on."
+    ),
+    "lake_thaw": (
+        "Early spring breakup on a SMALL inland lake, with broken shore ice and open water. "
+        "Avoid people on ice, summer flowers and implausible icebergs."
+    ),
+}
+
+
 class AuroraImageGenerator:
     def __init__(
-        self, client: AsyncOpenAI, ledger: UsageLedger, *, photos: PhotoMemory | None = None
+        self,
+        client: AsyncOpenAI,
+        ledger: UsageLedger,
+        *,
+        store: SceneStore,
+        draft: Callable[[str, list[SceneDraft], str], Awaitable[SceneDraft]],
     ) -> None:
         self.client = client.with_options(max_retries=0, timeout=120.0)
         self.ledger = ledger
-        self.photos = photos
+        self.store = store
+        self.draft = draft
 
     async def generate(self, opportunity: Opportunity, *, purpose: str = "runtime") -> AuroraImage:
-        image = await self._generate(image_prompt(opportunity), purpose=purpose)
-        return AuroraImage(
-            image,
-            "Pretty good excuse to look north.\n"
-            "-# AI-generated U.P. scene inspired by favorable conditions near "
-            f"{opportunity.region} "
-            "last night. A viewing opportunity, not a confirmed sighting.",
-            "AI-generated illustration: green northern lights above Lake Superior, a rocky "
-            "Upper Peninsula shoreline and dark conifers. Not a photograph of last night.",
+        return await self._fresh_scene(
+            image_prompt(opportunity),
+            disclosure=(
+                "AI-generated U.P. scene inspired by favorable conditions near "
+                f"{opportunity.region} last night. A viewing opportunity, not a confirmed sighting."
+            ),
+            description=(
+                f"AI-generated imagined northern lights near {opportunity.region}. "
+                "Not a photograph of last night."
+            ),
+            purpose=purpose,
         )
 
     async def generate_requested(self, region: str, *, purpose: str = "runtime") -> AuroraImage:
-        if region in {"trail_camera", "woodpile", "lake_freeze", "lake_thaw", "lake_view"}:
+        if region in _SUBJECTS:
             return await self.generate_life(region, purpose=purpose)
-        image = await self._generate(scene_prompt(region), purpose=purpose)
-        return AuroraImage(
-            image,
-            {
-                "Marquette": "Lake Superior showing off.",
-                "Munising": "Would sit here for a while.",
-                "the Keweenaw": "Pretty good excuse to look north.",
-            }[region]
-            + f"\n-# AI-generated scene near {region}.",
-            f"AI-generated illustration of imagined northern lights over Lake Superior near "
-            f"{region}, with a rocky shoreline and dark conifers. Not a real photograph.",
+        return await self._fresh_scene(
+            scene_prompt(region),
+            disclosure=f"AI-generated scene near {region}.",
+            description=(
+                f"AI-generated illustration of imagined northern lights over Lake Superior near "
+                f"{region}. Not a real photograph."
+            ),
+            purpose=purpose,
         )
 
     async def generate_life(self, scene: str, *, purpose: str = "runtime") -> AuroraImage:
-        subjects = {
-            "lake_view": (
-                "A quiet lake view from the shore, natural daylight and ordinary scenery.",
-                "Not a bad view.",
-            ),
-            "trail_camera": (
-                "A candid trail-camera style view of a white-tailed deer at the edge of a "
-                "mixed conifer and birch forest, uneven ground, quiet natural daylight. "
-                "No artificial antler exaggeration or camera timestamp.",
-                "Management finally showed up.",
-            ),
-            "woodpile": (
-                "A modest neatly stacked split hardwood pile beside a simple woodshed, "
-                "work gloves resting on a chopping block, autumn leaves and mixed conifers. "
-                "No people, running tools, dangerous action or luxury cabin.",
-                "Winter can take its time.",
-            ),
-            "lake_freeze": (
-                "A SMALL inland lake with thin new ice along a sheltered shoreline, dark "
-                "open water farther out, frosty reeds and conifers. Not Lake Superior "
-                "frozen solid. No people on ice or implication it is safe to walk on.",
-                "Lake's starting to get ideas.",
-            ),
-            "lake_thaw": (
-                "Spring breakup on a SMALL inland lake: broken shore ice, open water, "
-                "wet stones and conifers. Restrained early spring colors, no summer "
-                "flowers, people on ice or implausible icebergs.",
-                "About time.",
-            ),
-        }
-        if scene not in subjects:
+        if scene not in _SUBJECTS:
             raise ValueError("Unapproved outdoor scene")
-        subject, caption = subjects[scene]
-        prompt = (
-            "Create an original photorealistic illustration of an imagined everyday scene "
-            "in Michigan's Upper Peninsula. " + subject + " Ordinary imperfect composition, "
-            "plausible scale and ecology, natural restrained colors. No text, watermark, "
-            "real person's likeness or claim of documenting an actual event."
+        subject = (
+            "Create an original photo-style illustration of an imagined everyday scene "
+            f"in Michigan's Upper Peninsula. {_SUBJECTS[scene]} Natural colors, plausible ecology "
+            "and scale, with no text, watermark, real person's likeness or evidence of an event."
         )
-        reference = await self.photos.reference(scene) if self.photos is not None else None
-        if reference is not None:
-            prompt += (
-                " Use the supplied photo as the composition reference. Preserve its exact "
-                "camera position, viewing direction, foreground/background layout and fixed "
-                "scene anchors. Create a new imagined moment with subtle natural variation. "
-                "For trail cameras preserve the original camera height and angle; wildlife "
-                "may change but the woods layout stays. The reference controls geography "
-                "and framing over generic prompt scenery. No new people or readable text."
-            )
-        data = await self._generate(prompt, purpose=purpose, reference=reference)
-
-        async def source_check() -> bool:
-            return reference is None or (
-                self.photos is not None and await self.photos.current(reference)
-            )
-
-        return AuroraImage(
-            data,
-            caption + "\n-# AI-generated U.P. scene.",
-            f"AI-generated imagined {scene.replace('_', ' ')} scene. Not a real photo."
-            + (" Composition based on an authorized source photo." if reference else ""),
-            source_check if reference is not None else None,
+        return await self._fresh_scene(
+            subject,
+            disclosure="AI-generated U.P. scene.",
+            description=f"AI-generated imagined {scene.replace('_', ' ')} scene. Not a real photo.",
+            purpose=purpose,
         )
 
-    async def _generate(
-        self, prompt: str, *, purpose: str, reference: PhotoReference | None = None
-    ) -> bytes:
+    async def _fresh_scene(
+        self, subject: str, *, disclosure: str, description: str, purpose: str
+    ) -> AuroraImage:
+        recent = await asyncio.to_thread(self.store.recent_artwork)
+        draft = await self.draft(subject, recent, purpose)
+        await asyncio.to_thread(self.store.check_draft, draft)
+        data = await self._generate(
+            f"{subject} Use this new composition within the scene requirements: {draft.direction}",
+            purpose=purpose,
+        )
+        await asyncio.to_thread(self.store.reserve_artwork, draft, data)
+        return AuroraImage(data, f"{draft.caption}\n-# {disclosure}", description)
+
+    async def _generate(self, prompt: str, *, purpose: str) -> bytes:
         reservation = await asyncio.to_thread(
             self.ledger.reserve_image,
             prompt_bytes=len(prompt.encode()),
             purpose=purpose,
-            image_tokens=80_000 if reference is not None else 0,
         )
         try:
-            if reference is not None and (
-                self.photos is None or not await self.photos.current(reference)
-            ):
-                raise ValueError("Reference source changed before generation")
-            if reference is not None:
-                response = await self.client.images.edit(
-                    image=("reference.jpg", reference.data, "image/jpeg"),
-                    model=IMAGE_MODEL,
-                    prompt=prompt,
-                    n=1,
-                    size="1536x1024",
-                    quality="medium",
-                    output_format="png",
-                    background="opaque",
-                )
-            else:
-                response = await self.client.images.generate(
-                    model=IMAGE_MODEL,
-                    prompt=prompt,
-                    n=1,
-                    size="1536x1024",
-                    quality="medium",
-                    output_format="png",
-                    background="opaque",
-                )
+            response = await self.client.images.generate(
+                model=IMAGE_MODEL,
+                prompt=prompt,
+                n=1,
+                size="1536x1024",
+                quality="medium",
+                output_format="png",
+                background="opaque",
+            )
             usage = response.usage
             if (
                 usage is None
-                or (reference is None and usage.input_tokens_details.image_tokens != 0)
+                or usage.input_tokens_details.image_tokens != 0
                 or usage.input_tokens_details.text_tokens + usage.input_tokens_details.image_tokens
                 != usage.input_tokens
                 or usage.total_tokens != usage.input_tokens + usage.output_tokens
