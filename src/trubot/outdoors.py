@@ -21,6 +21,7 @@ import aiohttp
 from trubot.aurora import EASTERN, USER_AGENT, _fetch, _time
 from trubot.aurora_image import AuroraImage
 from trubot.learning import LearningUnavailable, _private
+from trubot.requested_scenes import RepeatedScene
 
 FORECAST_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
 LIFE_SCENES = frozenset({"trail_camera", "woodpile", "lake_freeze", "lake_thaw"})
@@ -313,6 +314,9 @@ class OutdoorFeature:
                 await asyncio.to_thread(self.store.finish, key, "deferred")
                 return None
             image = await self.images.generate_life(candidate.scene, purpose=self.purpose)
+        except RepeatedScene:
+            await asyncio.to_thread(self.store.finish, key, "deferred")
+            return None
         except BaseException:
             await asyncio.to_thread(self.store.finish, key, "failed")
             raise

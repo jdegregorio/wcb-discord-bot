@@ -239,6 +239,11 @@ time, existing shared cooldown/caps, sensitive conversation, current permissions
 and withdrawal still gate images. Generated origin stays visible. No actual Andrew
 activity, wildlife sighting or current ice condition is implied.
 
+Each scheduled or requested U.P. scene starts with a new composition and caption
+based on the setting and subject. The image is generated from text. A private
+publication record shared by both routes blocks reused wording and visually
+similar renders across restarts. If a result repeats, Trubot skips the image.
+
 Initialize `trubot-outdoors init` once on the private app volume. The existing
 `TRUBOT_AURORA_CHANNEL_ID` opt-in/destination is retained; its store directory now
 also holds `outdoors.sqlite3`. `trubot-outdoors status` reports the next wake and

@@ -395,9 +395,6 @@ class TruBotClient(discord.Client):
             ):
                 await asyncio.to_thread(feature.store.finish, opportunity.morning, "deferred")
                 return False
-            if image.source_check is not None and not await image.source_check():
-                await asyncio.to_thread(feature.store.finish, opportunity.morning, "deferred")
-                return False
             # Commit before sending. An ambiguous send or crash must never duplicate a claim.
             await asyncio.to_thread(feature.store.finish, opportunity.morning, "send_uncertain")
             attachment = discord.File(
@@ -1161,9 +1158,6 @@ class TruBotClient(discord.Client):
                 )
             else:
                 if not await self._scene_request_current(channel, request, requester):
-                    await asyncio.to_thread(feature.store.finish, request_key, "blocked")
-                    return False
-                if image.source_check is not None and not await image.source_check():
                     await asyncio.to_thread(feature.store.finish, request_key, "blocked")
                     return False
                 # Commit before send. Discord.py also enforces nonce uniqueness for
